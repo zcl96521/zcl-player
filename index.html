@@ -22,10 +22,15 @@
   var q = new URLSearchParams(location.hash.slice(1));
   var id = (q.get("v") || "").replace(/[^A-Za-z0-9_-]/g, "");
   var start = Math.max(0, parseInt(q.get("start") || "0", 10) || 0);
+  var rawLang = (q.get("lang") || "").trim();
+  var lang = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(rawLang) ? rawLang : "";
+  var langLower = lang.toLowerCase();
+  var langBase = lang ? langLower.split("-")[0] : "";
   var note = document.getElementById("note");
   if (!id) { note.textContent = "This page plays YouTube videos inside ZCLreader. Open a video there."; return; }
-  var player = null, ready = false;
-  var ALLOWED = { playVideo: 1, pauseVideo: 1, seekTo: 1, setPlaybackRate: 1, mute: 1, unMute: 1, setVolume: 1 };
+  var player = null, ready = false, captionsDone = false, playingSeen = false;
+  var ALLOWED = Object.create(null);
+  ["playVideo", "pauseVideo", "seekTo", "setPlaybackRate", "mute", "unMute", "setVolume"].forEach(function (k) { ALLOWED[k] = 1; });
   function tell(message) { if (parent !== window) parent.postMessage(JSON.stringify(message), "*"); }
   function report() {
     if (!ready) return;
@@ -34,20 +39,54 @@
       playerState: player.getPlayerState(), playbackRate: player.getPlaybackRate()
     } });
   }
+  function fixCaptions() {
+    if (!lang || captionsDone || !player || !player.getOption || !player.setOption) return;
+    try {
+      var cur = player.getOption("captions", "track");
+      if (!cur || !cur.languageCode) return;
+      if (String(cur.languageCode).toLowerCase().split("-")[0] === langBase) { captionsDone = true; return; }
+      var list = player.getOption("captions", "tracklist");
+      if (!Array.isArray(list) || !list.length) return;
+      var exact = null, baseWritten = null, baseAny = null;
+      for (var i = 0; i < list.length; i++) {
+        var t = list[i];
+        if (!t || !t.languageCode) continue;
+        var code = String(t.languageCode).toLowerCase();
+        var isAsr = t.kind === "asr";
+        if (code === langLower && (!exact || (exact.kind === "asr" && !isAsr))) exact = t;
+        if (code.split("-")[0] === langBase) {
+          if (!isAsr && !baseWritten) baseWritten = t;
+          if (!baseAny) baseAny = t;
+        }
+      }
+      var pick = exact || baseWritten || baseAny;
+      if (pick) player.setOption("captions", "track", pick);
+      captionsDone = true;
+    } catch (err) {}
+  }
   window.addEventListener("message", function (e) {
     if (e.source !== parent || typeof e.data !== "string") return;
     var data; try { data = JSON.parse(e.data); } catch (err) { return; }
+    if (!data || typeof data !== "object") return;
     if (data.event === "listening") { report(); return; }
-    if (data.event === "command" && ready && ALLOWED[data.func]) player[data.func].apply(player, data.args || []);
+    if (data.event === "command" && ready && typeof data.func === "string" && Object.prototype.hasOwnProperty.call(ALLOWED, data.func) && (data.args === undefined || Array.isArray(data.args))) {
+      player[data.func].apply(player, data.args || []);
+    }
   });
   window.onYouTubeIframeAPIReady = function () {
     note.remove();
+    var vars = { playsinline: 1, rel: 0, modestbranding: 1, start: start, autoplay: q.get("autoplay") === "1" ? 1 : 0, origin: location.origin };
+    if (lang) { vars.cc_lang_pref = lang; vars.hl = lang; }
     player = new YT.Player("player", {
       videoId: id,
-      playerVars: { playsinline: 1, rel: 0, modestbranding: 1, start: start, autoplay: q.get("autoplay") === "1" ? 1 : 0, origin: location.origin },
+      playerVars: vars,
       events: {
         onReady: function () { ready = true; tell({ event: "onReady" }); report(); setInterval(report, 250); },
-        onStateChange: report,
+        onStateChange: function (e) {
+          report();
+          if (e && e.data === 1 && !playingSeen) { playingSeen = true; fixCaptions(); }
+        },
+        onApiChange: function () { fixCaptions(); },
         onPlaybackRateChange: report,
         onError: function (e) { tell({ event: "onError", info: e.data }); }
       }
@@ -55,6 +94,7 @@
   };
   var s = document.createElement("script");
   s.src = "https://www.youtube.com/iframe_api";
+  s.onerror = function () { tell({ event: "onError", info: -1 }); };
   document.head.appendChild(s);
 })();
 </script>
